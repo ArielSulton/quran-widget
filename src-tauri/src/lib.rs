@@ -101,14 +101,34 @@ pub fn linux_webkit_env(
     }
 }
 
+/// Variabel lingkungan agar jendela bisa tetap di paling depan pada sesi Wayland (kosong bila
+/// `GDK_BACKEND` sudah disetel pengguna, sesinya bukan Wayland, atau XWayland tidak ada).
+///
+/// Alasan: pada Wayland native, GNOME mengabaikan permintaan "keep above" dari aplikasi GTK,
+/// sehingga `alwaysOnTop` tidak berpengaruh. Lewat XWayland permintaan itu diterima. Daftar
+/// `x11,wayland` membuat GTK tetap bisa memakai Wayland bila X11 gagal dibuka.
+pub fn linux_gdk_env(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str)> {
+    const NAME: &str = "GDK_BACKEND";
+    if lookup(NAME).is_none() && lookup("WAYLAND_DISPLAY").is_some() && lookup("DISPLAY").is_some()
+    {
+        vec![(NAME, "x11,wayland")]
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn run() {
     // Harus sebelum inisialisasi GTK/WebKit dan sebelum thread mana pun dibuat (set_var tidak
     // aman terhadap pembacaan lingkungan dari thread lain).
     #[cfg(target_os = "linux")]
-    for (name, value) in
-        linux_webkit_env(|key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()))
     {
-        std::env::set_var(name, value);
+        let lookup = |key: &str| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned());
+        for (name, value) in linux_webkit_env(lookup)
+            .into_iter()
+            .chain(linux_gdk_env(lookup))
+        {
+            std::env::set_var(name, value);
+        }
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -170,7 +190,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{linux_webkit_env, pick_timing_dir};
+    use super::{linux_gdk_env, linux_webkit_env, pick_timing_dir};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -219,5 +239,39 @@ mod tests {
             None
         });
         assert_eq!(*asked.borrow(), vec!["WEBKIT_DISABLE_COMPOSITING_MODE"]);
+    }
+
+    fn gdk_env(vars: &[(&str, &str)]) -> Vec<(&'static str, &'static str)> {
+        linux_gdk_env(|key| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn wayland_session_with_xwayland_uses_x11() {
+        let got = gdk_env(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]);
+        assert_eq!(got, vec![("GDK_BACKEND", "x11,wayland")]);
+    }
+
+    #[test]
+    fn user_gdk_backend_is_respected() {
+        let got = gdk_env(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":0"),
+            ("GDK_BACKEND", "wayland"),
+        ]);
+        assert_eq!(got, vec![]);
+    }
+
+    #[test]
+    fn x11_session_is_left_alone() {
+        assert_eq!(gdk_env(&[("DISPLAY", ":0")]), vec![]);
+    }
+
+    #[test]
+    fn wayland_without_xwayland_is_left_alone() {
+        assert_eq!(gdk_env(&[("WAYLAND_DISPLAY", "wayland-0")]), vec![]);
     }
 }
